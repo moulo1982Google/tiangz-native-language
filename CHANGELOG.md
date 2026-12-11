@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.0 Core / 0.17.0 Extension（套件 TiangZ 0.8.0，标签 `v0.18.0`，2026-12-11）
+
+- 新增 `.native` 异步 Worker 声明语法 `worker <name> { @opId(N) op Name(...): Ret; }`：支持跨文件同名 `worker` 分块合并校验、工作区全局唯一 `@opId(1..4294967295)`、`workerName` 与宿主 `native.workers[].name` 对齐校验，以及 Rust 2024 关键字（如 `gen`）、投影命名（`snake_case` / `camelCase` / 跨 Worker PascalCase）、双下划线与宿主保留方法（`call`、`drain`、`stats`）碰撞检查。
+- `@tiangz/native-language-core/codegen` 新增 `generateNativeWorkerFiles` 并接入 `generateNativeFiles`，生成 TypeScript 与 Rust 二进制 v2 编解码（12 字节小端帧头 `version=2`、`flags`、`opId`、`payloadBytes`，`bytes`/`f64[]` 长度前缀，`i64` 映射 `bigint`）、协作取消上下文与 22 字节黄金向量校验；既有不含 `worker` 声明的 schema 保持向后兼容。
+- VS Code 扩展（VSIX `0.17.0`）同步升级：支持 `worker` 与 `i64` 语法高亮、代码片段、工作区索引及 Language Server 诊断、补全、Hover、跳转定义、查找引用与文档大纲。
+- 依赖审计维持 0 high / 0 critical（生产依赖 0 项）；开发与打包链路保留 3 项上游 `minimatch` 中危（经 `@vscode/vsce` 与 `vscode-languageclient`），照实记录。
+
 ## 0.17.3 Core / 0.16.5 Extension（套件 TiangZ 0.7.8，标签 `v0.17.3`）
 
 - 开发与打包依赖安全补丁：`@vscode/vsce` 4.1.0 带入的 `@azure/identity` 4.14.1、`@azure/msal-node` 7.1.2。审计：全部 0 high / 3 moderate，生产 0。剩余 3 项为 `minimatch` 中危（经 `vscode-languageclient`、`@vscode/vsce`），上游暂无修复版本。
