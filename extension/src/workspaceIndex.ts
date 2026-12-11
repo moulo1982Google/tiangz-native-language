@@ -18,6 +18,7 @@ export interface WorkspaceIndexStats {
   readonly validationCount: number;
   readonly entityCount: number;
   readonly operationCount: number;
+  readonly workerOperationCount: number;
   readonly lastValidationMs: number;
   readonly maxValidationMs: number;
 }
@@ -48,7 +49,7 @@ export class NativeWorkspaceIndex {
   private validationCount = 0;
   private lastValidationMs = 0;
   private maxValidationMs = 0;
-  private lastModel: NativeSemanticModel = { entities: [], operations: [] };
+  private lastModel: NativeSemanticModel = { entities: [], operations: [], workerOperations: [] };
   private workspaceRoots: readonly string[] = [];
   private readonly models = new Map<string, NativeSemanticModel>();
 
@@ -62,7 +63,7 @@ export class NativeWorkspaceIndex {
   public setWorkspaceFolders(uris: readonly string[]): void {
     this.workspaceRoots = [...new Set(uris.map(normalizeUri))].sort((left, right) => right.length - left.length);
     this.models.clear();
-    this.lastModel = { entities: [], operations: [] };
+    this.lastModel = { entities: [], operations: [], workerOperations: [] };
   }
 
   private owner(uri: string): string {
@@ -141,7 +142,9 @@ export class NativeWorkspaceIndex {
   }
 
   public getModel(uri?: string): NativeSemanticModel {
-    return uri === undefined ? this.lastModel : this.models.get(this.owner(uri)) ?? { entities: [], operations: [] };
+    return uri === undefined
+      ? this.lastModel
+      : this.models.get(this.owner(uri)) ?? { entities: [], operations: [], workerOperations: [] };
   }
 
   public validate(): ValidationSnapshot {
@@ -184,6 +187,7 @@ export class NativeWorkspaceIndex {
     this.lastModel = {
       entities: analyses.flatMap(analysis => analysis.model.entities),
       operations: analyses.flatMap(analysis => analysis.model.operations),
+      workerOperations: analyses.flatMap(analysis => analysis.model.workerOperations ?? []),
     };
     return {
       diagnosticsByUri: grouped,
@@ -200,6 +204,7 @@ export class NativeWorkspaceIndex {
       validationCount: this.validationCount,
       entityCount: this.lastModel.entities.length,
       operationCount: this.lastModel.operations.length,
+      workerOperationCount: (this.lastModel.workerOperations ?? []).length,
       lastValidationMs: this.lastValidationMs,
       maxValidationMs: this.maxValidationMs,
     };
@@ -208,7 +213,7 @@ export class NativeWorkspaceIndex {
   public clear(): void {
     this.entries.clear();
     this.models.clear();
-    this.lastModel = { entities: [], operations: [] };
+    this.lastModel = { entities: [], operations: [], workerOperations: [] };
   }
 }
 

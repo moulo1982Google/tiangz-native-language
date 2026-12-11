@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -7,6 +8,9 @@ import {
   assertValidNativeWorkspace,
   formatNativeDocument,
   findNextAvailableTypeId,
+  NATIVE_WORKER_PROTOCOL_VERSION,
+  nativeRustWorkerDispatchName,
+  nativeRustWorkerOperationName,
   NativeLanguageError,
   lexNativeDocument,
   parseNativeDocument,
@@ -14,6 +18,9 @@ import {
   projectNativeEntitySymbols,
   projectNativeFieldSymbols,
   projectNativeOperationSymbols,
+  projectNativeWorkerOperationDescriptor,
+  projectNativeWorkerOperationSymbols,
+  projectNativeWorkerSchemaDescriptor,
 } from "../dist/index.js";
 
 const entitySource = `namespace demo;
@@ -395,4 +402,191 @@ test("bounds token and diagnostic allocation for hostile input", () => {
   const document = parseNativeDocument(text, "Hostile.native", { maxTokens: 50, maxDiagnostics: 10 });
   assert.ok(document.diagnostics.length <= 11);
   assert.ok(document.diagnostics.some((diagnostic) => diagnostic.code === "native.performance.parser-diagnostic-limit"));
+});
+
+test("parses, validates, formats, and projects async binary v2 worker declarations", () => {
+  const workerSource = `namespace sim;
+
+worker   simulation {
+  @opId ( 7 ) // golden vector
+  op score(count:u32,data:bytes):u32 ;
+  @opId(8)
+  op evaluate(seed: i64, weights: f64[], enabled: bool): f64[];
+}
+`;
+  const formatted = formatNativeDocument(workerSource);
+  assert.equal(
+    formatted,
+    `namespace sim;\n\nworker simulation {\n  @opId(7)  // golden vector\n  op score(count: u32, data: bytes): u32;\n  @opId(8)\n  op evaluate(seed: i64, weights: f64[], enabled: bool): f64[];\n}\n`,
+  );
+  assert.equal(formatNativeDocument(formatted), formatted);
+
+  const model = assertValidNativeWorkspace([
+    { uri: "Entity.native", text: entitySource },
+    { uri: "SimWorker.native", text: formatted },
+    {
+      uri: "MoreWorkers.native",
+      text: `namespace sim;
+worker simulation {
+  @opId(9)
+  op ping(): void;
+}
+worker physics {
+  @opId(10)
+  op score(count: u32): f64;
+}
+`,
+    },
+  ]);
+
+  assert.equal(model.workerOperations.length, 4);
+  const scoreOp = model.workerOperations.find((op) => op.workerName === "simulation" && op.name === "score");
+  assert.ok(scoreOp);
+  assert.equal(scoreOp.opId, 7);
+  assert.deepEqual(scoreOp.params.map((param) => ({ name: param.name, type: param.type })), [
+    { name: "count", type: "u32" },
+    { name: "data", type: "bytes" },
+  ]);
+  assert.equal(scoreOp.returnType, "u32");
+
+  // 校验符号投影与 SHA-256 指纹（与 node:crypto 逐字节比对）。
+  // Verify symbol projection and SHA-256 fingerprint against node:crypto.
+  assert.equal(nativeRustWorkerOperationName("simulation", "score"), "worker_simulation_score");
+  assert.equal(nativeRustWorkerDispatchName("simulation"), "dispatch_worker_simulation");
+  assert.deepEqual(projectNativeWorkerOperationSymbols(scoreOp), {
+    rust: [
+      "worker_simulation_score",
+      "simulation::ScoreInput",
+      "simulation::ScoreOutput",
+      "dispatch_worker_simulation",
+    ],
+    typeScript: [
+      "NativeWorkers.simulation.score.submit",
+      "NativeWorkers.simulation.score.call",
+      "SimulationScoreInput",
+      "SimulationScoreOutput",
+    ],
+  });
+
+  const opDesc = projectNativeWorkerOperationDescriptor(scoreOp);
+  const expectedOpHash = createHash("sha256")
+    .update(JSON.stringify({
+      protocolVersion: NATIVE_WORKER_PROTOCOL_VERSION,
+      workerName: "simulation",
+      opName: "score",
+      opId: 7,
+      params: [{ name: "count", type: "u32" }, { name: "data", type: "bytes" }],
+      returnType: "u32",
+    }))
+    .digest("hex");
+  assert.equal(opDesc.schemaFingerprint, expectedOpHash);
+
+  const schemaDesc = projectNativeWorkerSchemaDescriptor(model);
+  assert.equal(schemaDesc.protocolVersion, 2);
+  assert.equal(schemaDesc.operations.length, 4);
+  assert.deepEqual(
+    schemaDesc.operations.map((entry) => `${entry.workerName}.${entry.opName}@${entry.opId}`),
+    ["physics.score@10", "simulation.score@7", "simulation.evaluate@8", "simulation.ping@9"],
+  );
+  // 变更参数顺序或 opId 必须改变 schemaFingerprint。
+  // Changing parameter order or opId must change schemaFingerprint.
+  const reordered = projectNativeWorkerOperationDescriptor({
+    ...scoreOp,
+    params: [...scoreOp.params].reverse(),
+  });
+  assert.notEqual(reordered.schemaFingerprint, opDesc.schemaFingerprint);
+});
+
+test("rejects invalid worker names, duplicate opId, duplicate worker ops, reserved names, and unsupported types", () => {
+  const analysis = analyzeNativeWorkspace([
+    { uri: "Entity.native", text: entitySource },
+    {
+      uri: "BadWorkers.native",
+      text: `namespace bad;
+@typeId(1)
+worker BadName {
+  @opId(1)
+  op ok(): void;
+}
+worker empty_worker {}
+worker sim {
+  op missingId(): void;
+  @opId(0)
+  op zeroId(): void;
+  @opId(7)
+  op first(a: f32, a: void): f32;
+  @opId(7)
+  op second(): u32;
+  @opId(8)
+  op First(): u32;
+  @opId(9)
+  op drain(): void;
+  @opId(10)
+  @hot
+  op extraAnn(cx: u32): u32;
+}
+`,
+    },
+  ]);
+
+  const codes = new Set(analysis.diagnostics.map((diagnostic) => diagnostic.code));
+  assert.ok(codes.has("native.parse.worker-modifier"));
+  assert.ok(codes.has("native.semantic.invalid-worker-name"));
+  assert.ok(codes.has("native.semantic.empty-worker"));
+  assert.ok(codes.has("native.semantic.op-id-required"));
+  assert.ok(codes.has("native.semantic.op-id-range"));
+  assert.ok(codes.has("native.semantic.duplicate-op-id"));
+  assert.ok(codes.has("native.semantic.duplicate-worker-operation"));
+  assert.ok(codes.has("native.semantic.reserved-worker-operation-name"));
+  assert.ok(codes.has("native.semantic.unknown-worker-op-annotation"));
+  assert.ok(codes.has("native.semantic.invalid-parameter-name"));
+  assert.ok(codes.has("native.semantic.duplicate-parameter"));
+  assert.ok(codes.has("native.semantic.invalid-worker-parameter-type"));
+  assert.ok(codes.has("native.semantic.invalid-worker-return-type"));
+  assert.ok(analysis.diagnostics.every((diagnostic) => !/Expected|Unsupported|Unknown|must extend/.test(diagnostic.message)));
+});
+
+test("rejects Rust 2024 keywords (gen), projected snake_case keywords, double-underscore names, and cross-worker Pascal collisions", () => {
+  const analysis = analyzeNativeWorkspace([
+    { uri: "Entity.native", text: entitySource },
+    {
+      uri: "Collisions.native",
+      text: `namespace col;
+worker gen {
+  @opId(1)
+  op run(): void;
+}
+worker sim_a {
+  @opId(2)
+  op b_score(Type: u32, Match: i32, Gen: u32, __hidden: u32): u32;
+  @opId(3)
+  op gen(): void;
+  @opId(4)
+  op __internal(): void;
+  @opId(5)
+  op foo_bar(): void;
+  @opId(6)
+  op foo__bar(): void;
+}
+worker sim {
+  @opId(7)
+  op a_b_score(): u32;
+}
+`,
+    },
+  ]);
+
+  const byCode = (code) => analysis.diagnostics.filter((diagnostic) => diagnostic.code === code);
+  assert.ok(byCode("native.semantic.invalid-worker-name").some((d) => d.message.includes("gen")));
+  assert.ok(byCode("native.semantic.reserved-worker-operation-name").some((d) => d.message.includes("gen")));
+  assert.ok(byCode("native.semantic.reserved-worker-operation-name").some((d) => d.message.includes("__internal")));
+  const badParams = byCode("native.semantic.invalid-parameter-name").map((d) => d.message);
+  assert.ok(badParams.some((m) => m.includes("Type")));
+  assert.ok(badParams.some((m) => m.includes("Match")));
+  assert.ok(badParams.some((m) => m.includes("Gen")));
+  assert.ok(badParams.some((m) => m.includes("__hidden")));
+  const dups = byCode("native.semantic.duplicate-worker-operation").map((d) => d.message);
+  assert.ok(dups.some((m) => m.includes("foo__bar")), `expected same-worker Pascal collision: ${dups.join("; ")}`);
+  assert.ok(dups.some((m) => m.includes("SimABScore")), `expected cross-worker Pascal collision: ${dups.join("; ")}`);
+  assert.ok(analysis.diagnostics.every((diagnostic) => !/Expected|Unsupported|Unknown|must extend/.test(diagnostic.message)));
 });

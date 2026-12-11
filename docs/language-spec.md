@@ -9,7 +9,7 @@
 ```ebnf
 sourceFile      = namespaceDecl, { declaration } ;
 namespaceDecl   = "namespace", identifier, ";" ;
-declaration     = entityDecl | opDecl ;
+declaration     = entityDecl | opDecl | workerDecl ;
 identifier      = letter | "_", { letter | digit | "_" } ;
 ```
 
@@ -52,9 +52,9 @@ opDecl         = "op", identifier, "(", [ parameterList ], ")",
                  ":", opReturnType, ";" ;
 parameterList  = parameter, { ",", parameter } ;
 parameter      = identifier, ":", opParameterType ;
-opParameterType = "u32" | "i32" | "i8" | "f64" | "bool" |
+opParameterType = "u32" | "i32" | "i64" | "i8" | "f64" | "bool" |
                   "bytes" | "f64[]" ;
-opReturnType   = "u32" | "i32" | "i8" | "f64" | "bool" |
+opReturnType   = "u32" | "i32" | "i64" | "i8" | "f64" | "bool" |
                  "bytes" | "void" ;
 ```
 
@@ -63,6 +63,24 @@ op 名及其参数名必须唯一。Rust 实现函数使用 `op_native_` 加 op 
 ```text
 MapUpdateMovement -> op_native_map_update_movement
 ```
+
+## 异步 Worker 操作（二进制 v2）
+
+```ebnf
+workerDecl          = "worker", workerName, "{", { workerOpDecl }, "}" ;
+workerName          = lowerLetter, { lowerLetter | digit | "_" } ;
+workerOpDecl        = "@opId", "(", integer, ")", "op", identifier, "(",
+                      [ parameterList ], ")", ":", workerOpReturnType, ";" ;
+workerOpReturnType  = "u32" | "i32" | "i64" | "i8" | "f64" | "bool" |
+                      "bytes" | "f64[]" | "void" ;
+```
+
+当前语义约束：
+
+- `workerName` 必须匹配 `/^[a-z][a-z0-9_]{0,63}$/`，与宿主模块清单 `native.workers[].name` 对齐；同一 `workerName` 允许多文件分块声明，合并校验。
+- 每个异步 Worker op 必须声明 `@opId(1..4294967295)`，且 `opId` 在整个模块工作区内全局唯一。
+- 同一个 Worker 内的 op 名称（及其 camelCase / snake_case 投影）必须唯一，且不能与 `call`、`drain`、`stats` 等宿主保留方法重名。
+- 参数与返回类型按二进制 v2 小端 12 字节帧头（`version: u16 = 2`、`flags: u16 (0=req, 1=resp)`、`opId: u32`、`payloadBytes: u32`）和声明顺序编码：`bytes` 带 `u32` 字节数前缀，`f64[]` 带 `u32` 元素数前缀，`i64` 在 TS 映射为 `bigint`。
 
 ## 兼容性
 

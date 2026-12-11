@@ -79,7 +79,23 @@ export interface OperationDeclarationNode {
   readonly range: SourceRange;
 }
 
-export type DeclarationNode = EntityDeclarationNode | OperationDeclarationNode;
+export interface WorkerOperationDeclarationNode {
+  readonly kind: "workerOperation";
+  readonly annotations: readonly AnnotationNode[];
+  readonly name: IdentifierNode;
+  readonly parameters: readonly ParameterDeclarationNode[];
+  readonly returnType: TypeReferenceNode;
+  readonly range: SourceRange;
+}
+
+export interface WorkerDeclarationNode {
+  readonly kind: "worker";
+  readonly name: IdentifierNode;
+  readonly operations: readonly WorkerOperationDeclarationNode[];
+  readonly range: SourceRange;
+}
+
+export type DeclarationNode = EntityDeclarationNode | OperationDeclarationNode | WorkerDeclarationNode;
 
 export interface NativeDocument {
   readonly uri: string;
@@ -143,9 +159,22 @@ export interface NativeOperationModel {
   readonly range: SourceRange;
 }
 
+/** 绑定到 Native Worker 的异步二进制 v2 操作语义模型。 / Semantic model for an async binary v2 operation bound to a Native Worker. */
+export interface NativeWorkerOperationModel {
+  readonly namespace: string;
+  readonly sourceFile: string;
+  readonly workerName: string;
+  readonly name: string;
+  readonly opId: number;
+  readonly params: readonly NativeOperationParameterModel[];
+  readonly returnType: string;
+  readonly range: SourceRange;
+}
+
 export interface NativeSemanticModel {
   readonly entities: readonly NativeEntityModel[];
   readonly operations: readonly NativeOperationModel[];
+  readonly workerOperations?: readonly NativeWorkerOperationModel[];
 }
 
 export interface NativeWorkspaceAnalysis {

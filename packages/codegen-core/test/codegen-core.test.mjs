@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
+import { transformSync } from "esbuild";
+import ts from "typescript";
+
 import { assertValidNativeWorkspace } from "@tiangz/native-language-core";
-import { generateNativeFiles } from "../dist/index.js";
+import { generateNativeFiles, generateNativeWorkerFiles } from "../dist/index.js";
 
 const schema = assertValidNativeWorkspace([
   {
@@ -220,5 +227,374 @@ entity Wallet extends Entity { gold: u32; }
   for (const content of [plain, queued, transactional]) {
     assert.match(content, /schemaVersion: 1,/);
     assert.match(content, /persistence fields are incomplete/);
+  }
+});
+
+test("generates binary v2 worker codecs, facades, descriptors, and matches 22-byte golden vector", async () => {
+  const workerSchema = assertValidNativeWorkspace([
+    {
+      uri: "Entity.native",
+      text: `namespace demo;
+abstract entity Entity {
+  readonly id: u32;
+  readonly instanceId: u32;
+}
+`,
+    },
+    {
+      uri: "Workers.native",
+      text: `namespace demo;
+worker simulation {
+  @opId(7)
+  op score(count: u32, data: bytes): u32;
+  @opId(8)
+  op evaluate(seed: i64, weights: f64[], enabled: bool, delta: i32, tag: i8, scale: f64): f64[];
+  @opId(9)
+  op echoBytes(payload: bytes): bytes;
+  @opId(10)
+  op ping(): void;
+  @opId(11)
+  op checkFlag(flag: bool): bool;
+  @opId(12)
+  op addI64(a: i64, b: i64): i64;
+  @opId(13)
+  op shadowCheck(reader: bytes, frame: u32, writer: u32): u32;
+}
+`,
+    },
+  ]);
+
+  // 即使没有同步 op，只要存在异步 worker op 也允许生成，并产出 native_workers.rs 与 NativeWorkerOps.ts。
+  // Worker-only schemas without sync ops still generate valid native_ops.rs, native_workers.rs, and NativeWorkerOps.ts.
+  const files = generateNativeFiles(workerSchema);
+  assert.ok(files.some((file) => file.relativePath === "src/generated/native_workers.rs" && file.format === "rust"));
+  assert.ok(files.some((file) => file.relativePath === "app/generated/model/native/NativeWorkerOps.ts"));
+  const rustOps = files.find((file) => file.relativePath === "src/generated/native_ops.rs")?.content ?? "";
+  assert.match(rustOps, /deno_core::extension!\(native_data_host\);/);
+
+  const workerOnly = generateNativeWorkerFiles(workerSchema, { generatedBy: "test/worker-gen" });
+  assert.equal(workerOnly.descriptor.protocolVersion, 2);
+  assert.equal(workerOnly.descriptor.operations.length, 7);
+  const tsSource = workerOnly.files.find((file) => file.relativePath.endsWith("NativeWorkerOps.ts"))?.content ?? "";
+  const rustSource = workerOnly.files.find((file) => file.relativePath.endsWith("native_workers.rs"))?.content ?? "";
+
+  // 1) 严格 TypeScript 类型检查生成出的 NativeWorkerOps.ts（0 诊断）。
+  // 1) Strict TypeScript type-check the generated NativeWorkerOps.ts with zero diagnostics.
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "tiangz-native-worker-codegen-"));
+  try {
+    const tsFile = path.join(tmpDir, "NativeWorkerOps.ts");
+    writeFileSync(tsFile, tsSource, "utf8");
+    const program = ts.createProgram([tsFile], {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      exactOptionalPropertyTypes: true,
+      noEmit: true,
+      skipLibCheck: true,
+    });
+    const diagnostics = ts.getPreEmitDiagnostics(program);
+    assert.equal(
+      diagnostics.length,
+      0,
+      diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")).join("\n"),
+    );
+
+    // 2) 转译并动态加载生成的 TS 编解码器与 Facade，实测 22 字节黄金向量、解码拒绝、submit/call/release 行为。
+    // 2) Transpile and dynamically import generated TS codecs & facade to verify golden vector, rejections, submit/call/release.
+    const js = transformSync(tsSource, { loader: "ts", format: "esm", target: "node20" }).code;
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(js, "utf8").toString("base64")}`);
+
+    assert.equal(mod.NATIVE_WORKER_PROTOCOL_VERSION, 2);
+    assert.equal(mod.NATIVE_WORKER_SCHEMA_FINGERPRINT, workerOnly.descriptor.schemaFingerprint);
+    assert.equal(mod.NATIVE_WORKER_OPERATION_DESCRIPTORS.length, 7);
+
+    // 22 字节黄金向量：opId=7, count=2, data=[0xAA, 0xBB]
+    const expectedGolden = new Uint8Array([
+      0x02, 0x00, 0x00, 0x00,
+      0x07, 0x00, 0x00, 0x00,
+      0x0A, 0x00, 0x00, 0x00,
+      0x02, 0x00, 0x00, 0x00,
+      0x02, 0x00, 0x00, 0x00,
+      0xAA, 0xBB,
+    ]);
+    const encodedGolden = mod.encodeSimulationScoreRequest({
+      count: 2,
+      data: new Uint8Array([0xAA, 0xBB]),
+    });
+    assert.deepEqual([...encodedGolden], [...expectedGolden]);
+
+    // 响应解码（含非零 byteOffset 的 subarray 切片测试）
+    const makeResp = (opId, payload, { version = 2, flags = 1, declaredLen = payload.length } = {}) => {
+      const padded = new Uint8Array(4 + 12 + payload.length);
+      const slice = padded.subarray(4);
+      const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+      view.setUint16(0, version, true);
+      view.setUint16(2, flags, true);
+      view.setUint32(4, opId, true);
+      view.setUint32(8, declaredLen, true);
+      slice.set(payload, 12);
+      return slice;
+    };
+
+    const u32Payload = new Uint8Array(4);
+    new DataView(u32Payload.buffer).setUint32(0, 123456, true);
+    assert.equal(mod.decodeSimulationScoreResponse(makeResp(7, u32Payload)), 123456);
+
+    // i64 -> bigint 往返
+    const i64Payload = new Uint8Array(8);
+    new DataView(i64Payload.buffer).setBigInt64(0, -9_007_199_254_740_993n, true);
+    assert.equal(mod.decodeSimulationAddI64Response(makeResp(12, i64Payload)), -9_007_199_254_740_993n);
+
+    // f64[] 响应解码
+    const f64Payload = new Uint8Array(4 + 16);
+    const f64View = new DataView(f64Payload.buffer);
+    f64View.setUint32(0, 2, true);
+    f64View.setFloat64(4, 1.5, true);
+    f64View.setFloat64(12, -0.25, true);
+    assert.deepEqual([...mod.decodeSimulationEvaluateResponse(makeResp(8, f64Payload))], [1.5, -0.25]);
+
+    // bytes / bool / void 响应解码
+    const bytesPayload = new Uint8Array([2, 0, 0, 0, 0xAA, 0xBB]);
+    assert.deepEqual([...mod.decodeSimulationEchoBytesResponse(makeResp(9, bytesPayload))], [0xAA, 0xBB]);
+    assert.equal(mod.decodeSimulationCheckFlagResponse(makeResp(11, new Uint8Array([1]))), true);
+    assert.equal(mod.decodeSimulationCheckFlagResponse(makeResp(11, new Uint8Array([0]))), false);
+    assert.equal(mod.decodeSimulationPingResponse(makeResp(10, new Uint8Array(0))), undefined);
+
+    // 畸形帧拒绝：错版本、错方向、非法标志、错 opId、截断、尾随字节、非法 bool、f64[] 长度乘法溢出与超界防 OOM
+    const assertProtocolError = (fn) => {
+      assert.throws(fn, (error) => error instanceof mod.NativeWorkerError && error.code === "PROTOCOL_FRAME");
+    };
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(new Uint8Array(11)));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(7, u32Payload, { version: 1 })));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(7, u32Payload, { version: 3 })));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(7, u32Payload, { flags: 0 })));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(7, u32Payload, { flags: 2 })));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(8, u32Payload)));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(7, u32Payload.subarray(0, 3))));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(7, new Uint8Array([1, 0, 0, 0, 99]))));
+    assertProtocolError(() => mod.decodeSimulationScoreResponse(makeResp(7, u32Payload, { declaredLen: 5 })));
+    assertProtocolError(() => mod.decodeSimulationCheckFlagResponse(makeResp(11, new Uint8Array([2]))));
+    const overflowF64 = new Uint8Array(4);
+    new DataView(overflowF64.buffer).setUint32(0, 0x2000_0000, true);
+    assertProtocolError(() => mod.decodeSimulationEvaluateResponse(makeResp(8, overflowF64)));
+    const overLenF64 = new Uint8Array(4);
+    new DataView(overLenF64.buffer).setUint32(0, 0x0FFF_FFFF, true);
+    assertProtocolError(() => mod.decodeSimulationEvaluateResponse(makeResp(8, overLenF64)));
+
+    // 3) Facade submit / call / cancel / releaseBinary 安全释放路径测试
+    const submittedFrames = [];
+    const releasedHandles = [];
+    let nextSlot = 0;
+    let mode = "ok";
+    const mockHost = {
+      submitBinary(workerName, input) {
+        if (mode === "overloaded") throw new Error("[OVERLOADED] native worker overloaded");
+        if (mode === "draining") throw new Error("[DRAINING] native worker draining");
+        submittedFrames.push({ workerName, input: new Uint8Array(input) });
+        return { hostInstanceId: 1, workerId: 1, slotIndex: nextSlot++, slotGeneration: 1 };
+      },
+      awaitBinary(handle) {
+        if (mode === "wrap-throw") throw new Error("simulated JS wrap failure");
+        if (mode === "cancelled") return Promise.reject(new Error("[CANCELLED] native worker task cancelled"));
+        return Promise.resolve(makeResp(7, u32Payload));
+      },
+      cancelBinary() {
+        return "removed";
+      },
+      releaseBinary(handle) {
+        releasedHandles.push(handle);
+        return true;
+      },
+      drain: async () => undefined,
+      stats: () => ({
+        accepting: true, pending: 0, running: false, completed: 1, rejected: 0, failed: 0,
+        waitMicros: 0, computeMicros: 0, cancelled: 0, inFlightBytes: 0, pendingDeliveries: 0, retiredSlots: 0,
+      }),
+    };
+
+    const workers = mod.createNativeBinaryWorkers(mockHost, (name) => `org.example.sim::${name}`);
+
+    // submit 同步校验非法参数 -> 同步抛 INVALID_ARGUMENT，不调用 host.submitBinary
+    assert.throws(
+      () => workers.simulation.score.submit({ count: -1, data: new Uint8Array([1]) }),
+      (error) => error instanceof mod.NativeWorkerError && error.code === "INVALID_ARGUMENT",
+    );
+    assert.equal(submittedFrames.length, 0);
+
+    // call 将同步参数/过载/停单异常转为 rejected Promise
+    await assert.rejects(
+      () => workers.simulation.score.call({ count: -1, data: new Uint8Array([1]) }),
+      (error) => error instanceof mod.NativeWorkerError && error.code === "INVALID_ARGUMENT",
+    );
+    mode = "overloaded";
+    assert.throws(
+      () => workers.simulation.score.submit({ count: 2, data: new Uint8Array([0xAA, 0xBB]) }),
+      (error) => error instanceof mod.NativeWorkerError && error.code === "OVERLOADED",
+    );
+    await assert.rejects(
+      () => workers.simulation.score.call({ count: 2, data: new Uint8Array([0xAA, 0xBB]) }),
+      (error) => error instanceof mod.NativeWorkerError && error.code === "OVERLOADED",
+    );
+    mode = "draining";
+    await assert.rejects(
+      () => workers.simulation.score.call({ count: 2, data: new Uint8Array([0xAA, 0xBB]) }),
+      (error) => error instanceof mod.NativeWorkerError && error.code === "DRAINING",
+    );
+
+    // submit 成功后包装（awaitBinary）抛错 -> 必须调用 releaseBinary 释放刚提交的句柄
+    mode = "wrap-throw";
+    assert.throws(
+      () => workers.simulation.score.submit({ count: 2, data: new Uint8Array([0xAA, 0xBB]) }),
+      /simulated JS wrap failure/,
+    );
+    assert.equal(releasedHandles.length, 1);
+    assert.equal(releasedHandles[0].slotIndex, 0);
+
+    // 正常 submit + cancel + await，且透传精确 22 字节黄金向量
+    mode = "ok";
+    const task = workers.simulation.score.submit({ count: 2, data: new Uint8Array([0xAA, 0xBB]) });
+    assert.equal(task.cancel(), "removed");
+    assert.equal(await task.result, 123456);
+    assert.equal(submittedFrames.at(-1).workerName, "org.example.sim::simulation");
+    assert.deepEqual([...submittedFrames.at(-1).input], [...expectedGolden]);
+
+    // 异步 Cancelled 错误归一化为 NativeWorkerError("CANCELLED")，并验证多行错误消息不丢失错误码
+    mode = "cancelled";
+    await assert.rejects(
+      () => workers.simulation.score.call({ count: 2, data: new Uint8Array([0xAA, 0xBB]) }),
+      (error) => error instanceof mod.NativeWorkerError && error.code === "CANCELLED",
+    );
+    const multilineErr = mod.normalizeNativeWorkerError(
+      new Error("[INVALID_ARGUMENT] line1\nline2\r\nline3"),
+    );
+    assert.ok(multilineErr instanceof mod.NativeWorkerError);
+    assert.equal(multilineErr.code, "INVALID_ARGUMENT");
+    assert.equal(multilineErr.message, "[INVALID_ARGUMENT] line1\nline2\r\nline3");
+    const prefixedMultiline = mod.normalizeNativeWorkerError(
+      "Error: [PROTOCOL_FRAME] bad header\ndetails: truncated",
+    );
+    assert.equal(prefixedMultiline.code, "PROTOCOL_FRAME");
+    assert.equal(prefixedMultiline.message, "[PROTOCOL_FRAME] bad header\ndetails: truncated");
+
+    // 4) 若本机具备 rustc，真实编译生成的 native_workers.rs 并执行全类型 TS -> Rust -> TS 闭环测试（含 22 字节黄金向量与协作取消）！
+    // 4) If rustc is available, compile generated native_workers.rs and run a real all-types TS -> Rust -> TS round-trip (including 22B golden vector and cooperative cancel)!
+    const rustcProbe = spawnSync("rustc", ["--version"], { encoding: "utf8", windowsHide: true });
+    if (rustcProbe.status === 0) {
+      const encodedEval = mod.encodeSimulationEvaluateRequest({
+        seed: -9_007_199_254_740_993n,
+        weights: new Float64Array([1.25, -0.5, 3.75]),
+        enabled: true,
+        delta: -42,
+        tag: -7,
+        scale: 2.5,
+      });
+      const encodedEcho = mod.encodeSimulationEchoBytesRequest({ payload: new Uint8Array([0xDE, 0xAD, 0xBE, 0xEF]) });
+      const encodedPing = mod.encodeSimulationPingRequest();
+      const encodedFlag = mod.encodeSimulationCheckFlagRequest({ flag: true });
+      const encodedAddI64 = mod.encodeSimulationAddI64Request({
+        a: -9_007_199_254_740_993n,
+        b: 100n,
+      });
+      const encodedShadow = mod.encodeSimulationShadowCheckRequest({
+        reader: new Uint8Array([0x10, 0x20, 0x30]),
+        frame: 7,
+        writer: 5,
+      });
+
+      writeFileSync(path.join(tmpDir, "native_workers.rs"), rustSource, "utf8");
+      const harness = `
+#![deny(warnings)]
+mod native_workers;
+mod native_data {
+    use crate::native_workers::simulation::*;
+    use crate::native_workers::{WorkerContext, WorkerError};
+
+    pub fn worker_simulation_score(input: ScoreInput, cx: &WorkerContext) -> Result<ScoreOutput, WorkerError> {
+        if cx.is_cancelled() { return Err(WorkerError::cancelled()); }
+        assert_eq!(input.count, 2);
+        assert_eq!(input.data, vec![0xAA, 0xBB]);
+        Ok(input.count * 100 + input.data.len() as u32)
+    }
+
+    pub fn worker_simulation_evaluate(input: EvaluateInput, _cx: &WorkerContext) -> Result<EvaluateOutput, WorkerError> {
+        assert_eq!(input.seed, -9_007_199_254_740_993i64);
+        assert_eq!(input.weights, vec![1.25, -0.5, 3.75]);
+        assert!(input.enabled);
+        assert_eq!(input.delta, -42);
+        assert_eq!(input.tag, -7);
+        assert_eq!(input.scale, 2.5);
+        Ok(vec![input.weights.iter().sum(), input.scale * f64::from(input.delta), f64::from(input.tag)])
+    }
+
+    pub fn worker_simulation_echo_bytes(input: EchoBytesInput, _cx: &WorkerContext) -> Result<EchoBytesOutput, WorkerError> {
+        Ok(input.payload)
+    }
+
+    pub fn worker_simulation_ping(_input: PingInput, _cx: &WorkerContext) -> Result<PingOutput, WorkerError> {
+        Ok(())
+    }
+
+    pub fn worker_simulation_check_flag(input: CheckFlagInput, _cx: &WorkerContext) -> Result<CheckFlagOutput, WorkerError> {
+        Ok(!input.flag)
+    }
+
+    pub fn worker_simulation_add_i64(input: AddI64Input, _cx: &WorkerContext) -> Result<AddI64Output, WorkerError> {
+        Ok(input.a.wrapping_add(input.b))
+    }
+
+    pub fn worker_simulation_shadow_check(input: ShadowCheckInput, _cx: &WorkerContext) -> Result<ShadowCheckOutput, WorkerError> {
+        assert_eq!(input.reader, vec![0x10, 0x20, 0x30]);
+        Ok(input.reader.len() as u32 + input.frame * 10 + input.writer)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes { out.push_str(&format!("{b:02x}")); }
+    out
+}
+
+fn main() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let cx = native_workers::WorkerContext::new(Arc::new(AtomicBool::new(false)));
+    let cancelled_cx = native_workers::WorkerContext::new(Arc::new(AtomicBool::new(true)));
+
+    let golden: Vec<u8> = vec![${[...encodedGolden].join(", ")}];
+    let cancelled_err = native_workers::dispatch_worker_simulation(golden.clone(), &cancelled_cx, 256).unwrap_err();
+    assert_eq!(cancelled_err.code, native_workers::WorkerErrorCode::Cancelled);
+
+    let r_score = native_workers::dispatch_worker_simulation(golden, &cx, 256).expect("score");
+    let r_eval = native_workers::dispatch_worker_simulation(vec![${[...encodedEval].join(", ")}], &cx, 256).expect("eval");
+    let r_echo = native_workers::dispatch_worker_simulation(vec![${[...encodedEcho].join(", ")}], &cx, 256).expect("echo");
+    let r_ping = native_workers::dispatch_worker_simulation(vec![${[...encodedPing].join(", ")}], &cx, 256).expect("ping");
+    let r_flag = native_workers::dispatch_worker_simulation(vec![${[...encodedFlag].join(", ")}], &cx, 256).expect("flag");
+    let r_i64 = native_workers::dispatch_worker_simulation(vec![${[...encodedAddI64].join(", ")}], &cx, 256).expect("i64");
+    let r_shadow = native_workers::dispatch_worker_simulation(vec![${[...encodedShadow].join(", ")}], &cx, 256).expect("shadow");
+
+    assert_eq!(native_workers::simulation::decode_score_response(&r_score).unwrap(), 202);
+    println!("{}", [hex(&r_score), hex(&r_eval), hex(&r_echo), hex(&r_ping), hex(&r_flag), hex(&r_i64), hex(&r_shadow)].join(","));
+}
+`;
+      const mainRs = path.join(tmpDir, "main.rs");
+      const binPath = path.join(tmpDir, process.platform === "win32" ? "roundtrip.exe" : "roundtrip");
+      writeFileSync(mainRs, harness, "utf8");
+      const compile = spawnSync("rustc", ["--edition=2024", mainRs, "-o", binPath], { encoding: "utf8", windowsHide: true });
+      assert.equal(compile.status, 0, `rustc failed:\n${compile.stderr}`);
+      const exec = spawnSync(binPath, [], { encoding: "utf8", windowsHide: true });
+      assert.equal(exec.status, 0, `roundtrip bin failed:\n${exec.stderr}`);
+      const [hScore, hEval, hEcho, hPing, hFlag, hI64, hShadow] = exec.stdout.trim().split(",").map((part) => Uint8Array.from(Buffer.from(part, "hex")));
+      assert.equal(mod.decodeSimulationScoreResponse(hScore), 202);
+      assert.deepEqual([...mod.decodeSimulationEvaluateResponse(hEval)], [4.5, -105, -7]);
+      assert.deepEqual([...mod.decodeSimulationEchoBytesResponse(hEcho)], [0xDE, 0xAD, 0xBE, 0xEF]);
+      assert.equal(mod.decodeSimulationPingResponse(hPing), undefined);
+      assert.equal(mod.decodeSimulationCheckFlagResponse(hFlag), false);
+      assert.equal(mod.decodeSimulationAddI64Response(hI64), -9_007_199_254_740_893n);
+      assert.equal(mod.decodeSimulationShadowCheckResponse(hShadow), 78);
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

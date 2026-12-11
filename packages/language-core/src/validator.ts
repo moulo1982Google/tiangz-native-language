@@ -1,4 +1,5 @@
 import { parseNativeDocument } from "./parser.js";
+import { toNativeCamelCase, toNativePascalCase, toNativeSnakeCase } from "./projection.js";
 import type {
   AnnotationNode,
   EntityDeclarationNode,
@@ -11,14 +12,37 @@ import type {
   NativePersistenceWriteMode,
   NativeSemanticModel,
   NativeSource,
+  NativeWorkerOperationModel,
   NativeWorkspaceAnalysis,
   OperationDeclarationNode,
   SourceRange,
+  WorkerDeclarationNode,
+  WorkerOperationDeclarationNode,
 } from "./types.js";
 
 const ENTITY_FIELD_TYPES = new Set(["u32", "i32", "i8", "f32"]);
 const OP_PARAMETER_TYPES = new Set(["u32", "i32", "i64", "i8", "f64", "bool", "bytes", "f64[]"]);
 const OP_RETURN_TYPES = new Set(["u32", "i32", "i64", "i8", "f64", "bool", "bytes", "void"]);
+const WORKER_OP_PARAMETER_TYPES = new Set(["u32", "i32", "i64", "i8", "f64", "bool", "bytes", "f64[]"]);
+const WORKER_OP_RETURN_TYPES = new Set(["u32", "i32", "i64", "i8", "f64", "bool", "bytes", "f64[]", "void"]);
+const WORKER_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+const RESERVED_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]);
+const RESERVED_CODEGEN_IDENTIFIERS = new Set([
+  ...RESERVED_OBJECT_KEYS,
+  // Rust 2024 严格与保留关键字 / Rust 2024 strict & reserved keywords
+  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+  "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match",
+  "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
+  "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+  "abstract", "become", "box", "do", "final", "macro", "override", "priv", "try",
+  "typeof", "unsized", "virtual", "yield",
+  // JS/TS 保留关键字 / JS/TS reserved keywords
+  "class", "function", "var", "new", "delete", "default", "export", "import", "switch",
+  "case", "catch", "finally", "throw", "void", "this", "null", "undefined", "debugger",
+  "extends", "instanceof", "with", "arguments", "eval",
+]);
+const RESERVED_WORKER_OP_NAMES = new Set(["call", "drain", "stats", ...RESERVED_CODEGEN_IDENTIFIERS]);
+const MAX_WORKER_OP_ID = 0xffff_ffff;
 
 interface EntityEntry {
   readonly document: NativeDocument;
@@ -30,6 +54,17 @@ interface OperationEntry {
   readonly node: OperationDeclarationNode;
 }
 
+interface WorkerEntry {
+  readonly document: NativeDocument;
+  readonly node: WorkerDeclarationNode;
+}
+
+interface WorkerOperationEntry {
+  readonly document: NativeDocument;
+  readonly worker: WorkerDeclarationNode;
+  readonly node: WorkerOperationDeclarationNode;
+}
+
 export function analyzeNativeWorkspace(sources: readonly NativeSource[]): NativeWorkspaceAnalysis {
   const documents = sources.map((source) => parseNativeDocument(source.text, source.uri));
   return analyzeNativeDocuments(documents);
@@ -39,21 +74,25 @@ export function analyzeNativeDocuments(documents: readonly NativeDocument[]): Na
   const diagnostics: NativeDiagnostic[] = documents.flatMap((document) => [...document.diagnostics]);
   const entities: EntityEntry[] = [];
   const operations: OperationEntry[] = [];
+  const workers: WorkerEntry[] = [];
   for (const document of documents) {
     for (const declaration of document.declarations) {
       if (declaration.kind === "entity") entities.push({ document, node: declaration });
-      else operations.push({ document, node: declaration });
+      else if (declaration.kind === "operation") operations.push({ document, node: declaration });
+      else workers.push({ document, node: declaration });
     }
   }
 
   const entityByName = validateEntities(entities, diagnostics);
   validateOperations(operations, diagnostics);
+  const workerOperations = validateWorkers(workers, diagnostics);
   validateInheritance(entities, entityByName, diagnostics);
   validateEntityRoot(documents, entityByName, diagnostics);
 
   const model: NativeSemanticModel = {
     entities: entities.map(toEntityModel),
     operations: operations.map(toOperationModel),
+    workerOperations: workerOperations.map(toWorkerOperationModel),
   };
   diagnostics.sort(compareDiagnostics);
   return { documents, model, diagnostics };
@@ -337,6 +376,221 @@ function validateOperations(operations: readonly OperationEntry[], diagnostics: 
   }
 }
 
+function validateWorkers(
+  workers: readonly WorkerEntry[],
+  diagnostics: NativeDiagnostic[],
+): WorkerOperationEntry[] {
+  const entries: WorkerOperationEntry[] = [];
+  const workerNameByPascal = new Map<string, WorkerEntry>();
+  const opByWorkerKey = new Map<string, WorkerOperationEntry>();
+  const opByTopLevelTsPrefix = new Map<string, WorkerOperationEntry>();
+  const opById = new Map<number, WorkerOperationEntry>();
+
+  for (const workerEntry of workers) {
+    const { document, node: worker } = workerEntry;
+    const workerName = worker.name.name;
+    const workerSnake = toNativeSnakeCase(workerName);
+    const workerPascal = toNativePascalCase(workerName);
+    if (
+      workerName && (
+        !WORKER_NAME_PATTERN.test(workerName)
+        || workerName.startsWith("__")
+        || RESERVED_CODEGEN_IDENTIFIERS.has(workerName)
+        || RESERVED_CODEGEN_IDENTIFIERS.has(workerSnake)
+        || RESERVED_CODEGEN_IDENTIFIERS.has(workerPascal)
+      )
+    ) {
+      report(
+        diagnostics,
+        document.uri,
+        "native.semantic.invalid-worker-name",
+        `Worker 名称 ${workerName} 必须为小写字母开头的标识符（1..64 位小写字母、数字或下划线）且不能使用保留名`,
+        worker.name.range,
+      );
+    } else if (workerName) {
+      const existingWorker = workerNameByPascal.get(workerPascal);
+      if (existingWorker && existingWorker.node.name.name !== workerName) {
+        report(
+          diagnostics,
+          document.uri,
+          "native.semantic.invalid-worker-name",
+          `Worker 名称 ${workerName} 与 ${existingWorker.node.name.name} 的类型投影 ${workerPascal} 冲突`,
+          worker.name.range,
+        );
+      } else if (!existingWorker) {
+        workerNameByPascal.set(workerPascal, workerEntry);
+      }
+    }
+    if (worker.operations.length === 0) {
+      report(
+        diagnostics,
+        document.uri,
+        "native.semantic.empty-worker",
+        `Worker ${workerName || "(未命名)"} 至少需要声明一个异步 op`,
+        worker.range,
+      );
+    }
+    for (const op of worker.operations) {
+      const entry: WorkerOperationEntry = { document, worker, node: op };
+      entries.push(entry);
+
+      // 校验 @opId 注解与模块内唯一操作号。 / Validate @opId annotation and module-wide opId uniqueness.
+      const seenAnnotations = new Set<string>();
+      for (const annotation of op.annotations) {
+        const annName = annotation.name.name;
+        if (seenAnnotations.has(annName)) {
+          report(diagnostics, document.uri, "native.semantic.duplicate-annotation", `重复的 @${annName} 注解`, annotation.range);
+        } else {
+          seenAnnotations.add(annName);
+        }
+        if (annName === "opId") {
+          const value = annotation.arguments[0]?.value;
+          if (annotation.arguments.length !== 1 || !Number.isSafeInteger(value)) {
+            report(diagnostics, document.uri, "native.semantic.invalid-op-id", "@opId 必须且只能包含一个整数参数", annotation.range);
+          } else if (value! < 1 || value! > MAX_WORKER_OP_ID) {
+            report(diagnostics, document.uri, "native.semantic.op-id-range", "@opId 必须在 1 到 4294967295 之间", annotation.arguments[0]!.range);
+          }
+        } else if (annName) {
+          report(diagnostics, document.uri, "native.semantic.unknown-worker-op-annotation", `Worker op 不支持注解 @${annName}`, annotation.name.range);
+        }
+      }
+
+      const opIdAnnotation = op.annotations.find((candidate) => candidate.name.name === "opId");
+      if (!opIdAnnotation) {
+        report(
+          diagnostics,
+          document.uri,
+          "native.semantic.op-id-required",
+          `Worker op ${workerName}.${op.name.name} 必须声明 @opId(1..4294967295)`,
+          op.name.range,
+        );
+      } else {
+        const opId = readWorkerOpId(op);
+        if (opId !== undefined && opId >= 1 && opId <= MAX_WORKER_OP_ID) {
+          const previous = opById.get(opId);
+          if (previous) {
+            report(
+              diagnostics,
+              document.uri,
+              "native.semantic.duplicate-op-id",
+              `@opId(${opId}) 已被 ${previous.worker.name.name}.${previous.node.name.name} 使用`,
+              opIdAnnotation.range,
+            );
+          } else {
+            opById.set(opId, entry);
+          }
+        }
+      }
+
+      const opName = op.name.name;
+      if (opName) {
+        const camelName = toNativeCamelCase(opName);
+        const snakeName = toNativeSnakeCase(opName);
+        const pascalName = toNativePascalCase(opName);
+        if (
+          opName.startsWith("__")
+          || RESERVED_WORKER_OP_NAMES.has(opName)
+          || RESERVED_WORKER_OP_NAMES.has(camelName)
+          || RESERVED_WORKER_OP_NAMES.has(snakeName)
+          || RESERVED_WORKER_OP_NAMES.has(pascalName)
+        ) {
+          report(
+            diagnostics,
+            document.uri,
+            "native.semantic.reserved-worker-operation-name",
+            `Worker op 名称 ${opName} 与保留关键字或宿主保留方法冲突`,
+            op.name.range,
+          );
+        }
+        const keys = new Set([
+          `${workerName}::raw::${opName}`,
+          `${workerName}::camel::${camelName}`,
+          `${workerName}::snake::${snakeName}`,
+          `${workerName}::pascal::${pascalName}`,
+        ]);
+        let duplicate: WorkerOperationEntry | undefined;
+        for (const key of keys) {
+          const prev = opByWorkerKey.get(key);
+          if (prev) {
+            duplicate = prev;
+            break;
+          }
+        }
+        const topLevelTsPrefix = `${workerPascal}${pascalName}`;
+        const prevTopLevel = opByTopLevelTsPrefix.get(topLevelTsPrefix);
+        if (duplicate) {
+          report(
+            diagnostics,
+            document.uri,
+            "native.semantic.duplicate-worker-operation",
+            `Worker op ${workerName}.${opName} 与 ${duplicate.worker.name.name}.${duplicate.node.name.name}（${duplicate.document.uri}）重名或投影冲突`,
+            op.name.range,
+          );
+        } else if (prevTopLevel) {
+          report(
+            diagnostics,
+            document.uri,
+            "native.semantic.duplicate-worker-operation",
+            `Worker op ${workerName}.${opName} 与 ${prevTopLevel.worker.name.name}.${prevTopLevel.node.name.name}（${prevTopLevel.document.uri}）的顶层生成符号 ${topLevelTsPrefix} 冲突`,
+            op.name.range,
+          );
+        } else {
+          for (const key of keys) opByWorkerKey.set(key, entry);
+          opByTopLevelTsPrefix.set(topLevelTsPrefix, entry);
+        }
+      }
+
+      const paramNames = new Set<string>();
+      const paramSnakes = new Set<string>();
+      for (const parameter of op.parameters) {
+        const paramName = parameter.name.name;
+        const paramSnake = toNativeSnakeCase(paramName);
+        if (
+          paramName && (
+            paramName.startsWith("__")
+            || RESERVED_CODEGEN_IDENTIFIERS.has(paramName)
+            || RESERVED_CODEGEN_IDENTIFIERS.has(paramSnake)
+            || paramName === "cx"
+            || paramSnake === "cx"
+          )
+        ) {
+          report(
+            diagnostics,
+            document.uri,
+            "native.semantic.invalid-parameter-name",
+            `参数名 ${paramName}（或其 Rust 字段投影 ${paramSnake}）为保留标识，不能用于 Worker op`,
+            parameter.name.range,
+          );
+        }
+        if (paramName && (paramNames.has(paramName) || paramSnakes.has(paramSnake))) {
+          report(diagnostics, document.uri, "native.semantic.duplicate-parameter", `参数 ${paramName} 重复声明或命名投影冲突`, parameter.name.range);
+        }
+        paramNames.add(paramName);
+        paramSnakes.add(paramSnake);
+        if (!WORKER_OP_PARAMETER_TYPES.has(parameter.type.name)) {
+          report(
+            diagnostics,
+            document.uri,
+            "native.semantic.invalid-worker-parameter-type",
+            `Worker op 不支持参数类型 ${parameter.type.name}`,
+            parameter.type.range,
+          );
+        }
+      }
+      if (!WORKER_OP_RETURN_TYPES.has(op.returnType.name)) {
+        report(
+          diagnostics,
+          document.uri,
+          "native.semantic.invalid-worker-return-type",
+          `Worker op 不支持返回类型 ${op.returnType.name}`,
+          op.returnType.range,
+        );
+      }
+    }
+  }
+  return entries;
+}
+
 function validateInheritance(
   entities: readonly EntityEntry[],
   entityByName: ReadonlyMap<string, EntityEntry>,
@@ -507,6 +761,30 @@ function toOperationModel(entry: OperationEntry): NativeOperationModel {
     returnType: entry.node.returnType.name,
     range: entry.node.range,
   };
+}
+
+function toWorkerOperationModel(entry: WorkerOperationEntry): NativeWorkerOperationModel {
+  const opId = readWorkerOpId(entry.node);
+  return {
+    namespace: entry.document.namespace?.name.name ?? "",
+    sourceFile: entry.document.uri,
+    workerName: entry.worker.name.name,
+    name: entry.node.name.name,
+    opId: opId !== undefined && opId >= 1 && opId <= MAX_WORKER_OP_ID ? opId : 0,
+    params: entry.node.parameters.map((parameter) => ({
+      name: parameter.name.name,
+      type: parameter.type.name,
+      range: parameter.range,
+    })),
+    returnType: entry.node.returnType.name,
+    range: entry.node.range,
+  };
+}
+
+function readWorkerOpId(node: WorkerOperationDeclarationNode): number | undefined {
+  const annotation = node.annotations.find((candidate) => candidate.name.name === "opId");
+  const value = annotation?.arguments[0]?.value;
+  return Number.isSafeInteger(value) ? value : undefined;
 }
 
 function hasAnnotation(node: EntityDeclarationNode, name: string): boolean {

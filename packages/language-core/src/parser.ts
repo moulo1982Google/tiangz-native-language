@@ -14,6 +14,8 @@ import type {
   SourceRange,
   TypeReferenceNode,
   ParseNativeOptions,
+  WorkerDeclarationNode,
+  WorkerOperationDeclarationNode,
 } from "./types.js";
 
 export function parseNativeDocument(text: string, uri = "<memory>", options: ParseNativeOptions = {}): NativeDocument {
@@ -73,12 +75,21 @@ class NativeParser {
           }
           declarations.push(this.parseOperation(operationToken));
         } else {
-          this.report(
-            "native.parse.expected-declaration",
-            "此处应声明 entity 或 op",
-            this.current().range,
-          );
-          this.synchronizeDeclaration();
+          const workerToken = this.consumeText("worker");
+          if (workerToken) {
+            if (annotations.length > 0 || abstractToken) {
+              const range = annotations[0]?.range ?? abstractToken?.range ?? workerToken.range;
+              this.report("native.parse.worker-modifier", "注解和 abstract 不能用于 worker 声明", range);
+            }
+            declarations.push(this.parseWorker(workerToken));
+          } else {
+            this.report(
+              "native.parse.expected-declaration",
+              "此处应声明 entity、op 或 worker",
+              this.current().range,
+            );
+            this.synchronizeDeclaration();
+          }
         }
       }
       if (this.index === before) this.advance();
@@ -199,6 +210,57 @@ class NativeParser {
     };
   }
 
+  private parseWorker(keyword: Token): WorkerDeclarationNode {
+    const name = this.expectIdentifier("native.parse.worker-name", "worker 后应填写绑定的 Worker 名称");
+    this.expectSymbol("{", "native.parse.worker-open", "worker 操作列表前缺少 '{'");
+    const operations: WorkerOperationDeclarationNode[] = [];
+    while (!this.isEof() && !this.check("}")) {
+      const before = this.index;
+      const op = this.parseWorkerOperation();
+      if (op) operations.push(op);
+      if (this.index === before) this.advance();
+    }
+    const end = this.expectSymbol("}", "native.parse.worker-close", "worker 操作列表末尾缺少 '}'");
+    return {
+      kind: "worker",
+      name,
+      operations,
+      range: mergeRanges(keyword.range, end.range),
+    };
+  }
+
+  private parseWorkerOperation(): WorkerOperationDeclarationNode | undefined {
+    const annotations: AnnotationNode[] = [];
+    while (this.check("@")) annotations.push(this.parseAnnotation());
+    const start = annotations[0]?.range ?? this.current().range;
+    const opKeyword = this.consumeText("op");
+    if (!opKeyword) {
+      this.report("native.parse.expected-worker-op", "worker 块内应声明 op", this.current().range);
+      this.synchronizeMember();
+      return undefined;
+    }
+    const name = this.expectIdentifier("native.parse.operation-name", "op 后应填写操作名称");
+    this.expectSymbol("(", "native.parse.operation-open", "op 名称后缺少 '('");
+    const parameters: ParameterDeclarationNode[] = [];
+    if (!this.check(")")) {
+      do {
+        parameters.push(this.parseParameter());
+      } while (this.consumeSymbol(","));
+    }
+    this.expectSymbol(")", "native.parse.operation-close", "op 参数列表末尾缺少 ')'");
+    this.expectSymbol(":", "native.parse.operation-colon", "op 返回类型前缺少 ':'");
+    const returnType = this.parseType("native.parse.operation-return", "此处应填写 op 返回类型");
+    const end = this.expectSymbol(";", "native.parse.operation-semicolon", "op 声明末尾缺少 ';'");
+    return {
+      kind: "workerOperation",
+      annotations,
+      name,
+      parameters,
+      returnType,
+      range: mergeRanges(start, end.range),
+    };
+  }
+
   private parseParameter(): ParameterDeclarationNode {
     const start = this.current().range;
     const name = this.expectIdentifier("native.parse.parameter-name", "此处应填写参数名称");
@@ -257,7 +319,7 @@ class NativeParser {
 
   private synchronizeDeclaration(): void {
     while (!this.isEof()) {
-      if (this.check("@") || this.checkText("abstract") || this.checkText("entity") || this.checkText("op")) return;
+      if (this.check("@") || this.checkText("abstract") || this.checkText("entity") || this.checkText("op") || this.checkText("worker")) return;
       this.advance();
     }
   }

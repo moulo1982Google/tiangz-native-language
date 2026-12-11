@@ -11,6 +11,7 @@ import type {
   NativeGeneratedSymbols,
   NativeProjectedEntityField,
   NativeOperationModel,
+  NativeWorkerOperationModel,
   SourceRange as NativeSourceRange,
 } from "../../packages/language-core/src/index.js";
 import {
@@ -20,6 +21,8 @@ import {
   projectNativeEntitySymbols,
   projectNativeFieldSymbols,
   projectNativeOperationSymbols,
+  projectNativeWorkerOperationDescriptor,
+  projectNativeWorkerOperationSymbols,
   toNativeCamelCase,
 } from "../../packages/language-core/src/index.js";
 import {
@@ -234,17 +237,41 @@ connection.onSignatureHelp((params): SignatureHelp | null => {
       activeParameter: 0,
     };
   }
+  if (/@opId\s*\([^)]*$/.test(linePrefix)) {
+    return {
+      signatures: [{
+        label: "@opId(id: u32)",
+        documentation: "为异步 Worker op 分配模块内唯一、可锁定的 1..4294967295 二进制 v2 操作号。",
+        parameters: [{ label: "id: u32", documentation: "进入二进制 v2 12 字节帧头，发布后修改签名需分配新操作号。" }],
+      }],
+      activeSignature: 0,
+      activeParameter: 0,
+    };
+  }
 
   const operationMatch = /\bop\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)$/.exec(linePrefix);
   if (!operationMatch) return null;
   const operationName = operationMatch[1]!;
   const activeParameter = (operationMatch[2]!.match(/,/g) ?? []).length;
-  const operation = index.getModel(params.textDocument.uri).operations.find((candidate) => candidate.name === operationName);
+  const model = index.getModel(params.textDocument.uri);
+  const operation = model.operations.find((candidate) => candidate.name === operationName);
   if (operation) {
     const parameters = operation.params.map((parameter) => `${parameter.name}: ${parameter.type}`);
     return {
       signatures: [{
         label: `op ${operation.name}(${parameters.join(", ")}): ${operation.returnType}`,
+        parameters: parameters.map((label) => ({ label })),
+      }],
+      activeSignature: 0,
+      activeParameter: Math.min(activeParameter, Math.max(0, parameters.length - 1)),
+    };
+  }
+  const workerOp = (model.workerOperations ?? []).find((candidate) => candidate.name === operationName);
+  if (workerOp) {
+    const parameters = workerOp.params.map((parameter) => `${parameter.name}: ${parameter.type}`);
+    return {
+      signatures: [{
+        label: `worker ${workerOp.workerName} @opId(${workerOp.opId}) op ${workerOp.name}(${parameters.join(", ")}): ${workerOp.returnType}`,
         parameters: parameters.map((label) => ({ label })),
       }],
       activeSignature: 0,
@@ -447,6 +474,7 @@ function annotationCompletions(): CompletionItem[] {
     { label: "hot", detail: "将字段标记为高频访问数据，供 Rust 热池布局生成", kind: CompletionItemKind.Property },
     { label: "cold", detail: "将字段标记为低频访问数据，供 Rust 冷池布局生成", kind: CompletionItemKind.Property },
     { label: "transient", detail: "将运行时字段排除在持久化 Snapshot 之外", kind: CompletionItemKind.Property },
+    { label: "opId", detail: "为异步 Worker op 分配模块内唯一的 1..4294967295 操作号", kind: CompletionItemKind.Property, insertText: "opId(${1:1})", insertTextFormat: InsertTextFormat.Snippet },
   ];
 }
 
@@ -461,6 +489,7 @@ function declarationCompletions(): CompletionItem[] {
     { label: "entity", detail: "声明 Native Entity", kind: CompletionItemKind.Keyword },
     { label: "abstract entity", detail: "声明不可直接创建的抽象 Entity", kind: CompletionItemKind.Snippet, insertText: "abstract entity ${1:Entity} {\n  ${2}\n}", insertTextFormat: InsertTextFormat.Snippet },
     { label: "op", detail: "声明 TypeScript 调用 Rust Host 的 Native op", kind: CompletionItemKind.Snippet, insertText: "op ${1:Operation}(${2}): ${3:void};", insertTextFormat: InsertTextFormat.Snippet },
+    { label: "worker", detail: "声明绑定到 Native Worker 的异步二进制 v2 操作组", kind: CompletionItemKind.Snippet, insertText: "worker ${1:simulation} {\n  @opId(${2:1})\n  op ${3:score}(${4}): ${5:void};\n}", insertTextFormat: InsertTextFormat.Snippet },
     { label: "readonly", detail: "声明创建后不可通过通用 setter 修改的字段", kind: CompletionItemKind.Keyword },
   ];
 }
@@ -505,22 +534,43 @@ function describeNodeAt(document: NativeDocument, offset: number): string | unde
       const parent = declaration.parent ? ` extends ${declaration.parent.name}` : "";
       return entity ? describeEntityModel(entity, false) : `\`${declaration.abstract ? "abstract " : ""}entity ${declaration.name.name}${parent}\``;
     }
-    const parameters = declaration.parameters.map((parameter) => `${parameter.name.name}: ${parameter.type.name}`).join(", ");
-    const signature = `\`op ${declaration.name.name}(${parameters}): ${declaration.returnType.name}\``;
-    const operation = index.getModel(document.uri).operations.find(
-      (candidate) => candidate.sourceFile === document.uri && candidate.name === declaration.name.name,
-    );
-    return operation ? describeOperationModel(operation, false) : signature;
+    if (declaration.kind === "operation") {
+      const parameters = declaration.parameters.map((parameter) => `${parameter.name.name}: ${parameter.type.name}`).join(", ");
+      const signature = `\`op ${declaration.name.name}(${parameters}): ${declaration.returnType.name}\``;
+      const operation = index.getModel(document.uri).operations.find(
+        (candidate) => candidate.sourceFile === document.uri && candidate.name === declaration.name.name,
+      );
+      return operation ? describeOperationModel(operation, false) : signature;
+    }
+    for (const op of declaration.operations) {
+      if (containsOffset(op.range, offset)) {
+        const parameters = op.parameters.map((parameter) => `${parameter.name.name}: ${parameter.type.name}`).join(", ");
+        const workerOp = (index.getModel(document.uri).workerOperations ?? []).find(
+          (candidate) => candidate.sourceFile === document.uri
+            && candidate.workerName === declaration.name.name
+            && candidate.name === op.name.name,
+        );
+        return workerOp
+          ? describeWorkerOperationModel(workerOp, false)
+          : `\`worker ${declaration.name.name} op ${op.name.name}(${parameters}): ${op.returnType.name}\``;
+      }
+    }
+    return `### 异步 Worker ${markdownCode(declaration.name.name)}\n\n\`worker ${declaration.name.name}\`（包含 ${declaration.operations.length} 个异步二进制 v2 操作）`;
   }
   return undefined;
 }
 
 function describeGlobal(word: string, uri: string): string | undefined {
-  const entity = index.getModel(uri).entities.find((candidate) => candidate.name === word);
+  const model = index.getModel(uri);
+  const entity = model.entities.find((candidate) => candidate.name === word);
   if (entity) return describeEntityModel(entity);
-  const operation = index.getModel(uri).operations.find((candidate) => candidate.name === word);
+  const operation = model.operations.find((candidate) => candidate.name === word);
   if (operation) {
     return describeOperationModel(operation, true);
+  }
+  const workerOp = (model.workerOperations ?? []).find((candidate) => candidate.name === word);
+  if (workerOp) {
+    return describeWorkerOperationModel(workerOp, true);
   }
   return undefined;
 }
@@ -681,6 +731,27 @@ function describeOperationModel(operation: NativeOperationModel, showSource: boo
   return lines.join("\n");
 }
 
+function describeWorkerOperationModel(operation: NativeWorkerOperationModel, showSource: boolean): string {
+  const parameters = operation.params.map((parameter) => `${parameter.name}: ${parameter.type}`).join(", ");
+  const descriptor = projectNativeWorkerOperationDescriptor(operation);
+  const symbols = projectNativeWorkerOperationSymbols(operation);
+  const lines = [
+    `### 异步 Worker 操作 ${markdownCode(`${operation.workerName}.${operation.name}`)}`,
+    "",
+    `\`@opId(${operation.opId}) op ${operation.name}(${parameters}): ${operation.returnType}\``,
+    "",
+    `- **绑定 Worker**：${markdownCode(operation.workerName)}`,
+    `- **操作号（opId）**：${markdownCode(String(operation.opId))}（二进制 v2 帧协议）`,
+    `- **返回类型**：${markdownCode(operation.returnType)}`,
+    `- **Schema 指纹**：${markdownCode(descriptor.schemaFingerprint.slice(0, 16))}`,
+    `- **Rust 实现函数**：${markdownCode(descriptor.rustHandlerName)}`,
+    `- **Rust 分派适配器**：${markdownCode(descriptor.rustDispatchName)}`,
+  ];
+  appendGeneratedSymbols(lines, symbols);
+  if (showSource) lines.push("", `**声明文件**：${markdownCode(operation.sourceFile)}`);
+  return lines.join("\n");
+}
+
 function appendGeneratedSymbols(lines: string[], symbols: NativeGeneratedSymbols): void {
   lines.push("", "**生成符号**");
   if (symbols.rust.length > 0) lines.push(`- **Rust**：${symbols.rust.map(markdownCode).join(", ")}`);
@@ -757,7 +828,10 @@ function markdownCode(value: string): string {
   return `\`${value}\``;
 }
 
-type SymbolTarget = Readonly<{ kind: "entity" | "operation"; name: string }>;
+type SymbolTarget = Readonly<
+  | { kind: "entity" | "operation" | "worker"; name: string }
+  | { kind: "workerOperation"; workerName: string; name: string }
+>;
 
 function symbolAt(document: NativeDocument, offset: number, word: string): SymbolTarget | undefined {
   for (const declaration of document.declarations) {
@@ -769,6 +843,13 @@ function symbolAt(document: NativeDocument, offset: number, word: string): Symbo
       && containsOffset(declaration.parent.range, offset)) {
       return { kind: "entity", name: word };
     }
+    if (declaration.kind === "worker") {
+      for (const op of declaration.operations) {
+        if (op.name.name === word && containsOffset(op.name.range, offset)) {
+          return { kind: "workerOperation", workerName: declaration.name.name, name: word };
+        }
+      }
+    }
   }
   return undefined;
 }
@@ -776,7 +857,12 @@ function symbolAt(document: NativeDocument, offset: number, word: string): Symbo
 function findDefinition(target: SymbolTarget, uri: string): Definition | null {
   for (const document of index.getDocuments(uri)) {
     for (const declaration of document.declarations) {
-      if (declaration.kind === target.kind && declaration.name.name === target.name) {
+      if (target.kind === "workerOperation") {
+        if (declaration.kind === "worker" && declaration.name.name === target.workerName) {
+          const op = declaration.operations.find((candidate) => candidate.name.name === target.name);
+          if (op) return { uri: document.uri, range: toRange(op.name.range) } satisfies Location;
+        }
+      } else if (declaration.kind === target.kind && declaration.name.name === target.name) {
         return { uri: document.uri, range: toRange(declaration.name.range) } satisfies Location;
       }
     }
@@ -789,7 +875,12 @@ function findReferences(target: SymbolTarget, includeDeclaration: boolean, uri: 
   const seen = new Set<string>();
   for (const document of index.getDocuments(uri)) {
     for (const declaration of document.declarations) {
-      if (includeDeclaration && declaration.kind === target.kind && declaration.name.name === target.name) {
+      if (target.kind === "workerOperation") {
+        if (includeDeclaration && declaration.kind === "worker" && declaration.name.name === target.workerName) {
+          const op = declaration.operations.find((candidate) => candidate.name.name === target.name);
+          if (op) add(document.uri, op.name.range);
+        }
+      } else if (includeDeclaration && declaration.kind === target.kind && declaration.name.name === target.name) {
         add(document.uri, declaration.name.range);
       }
       if (target.kind === "entity" && declaration.kind === "entity" && declaration.parent?.name === target.name) {
@@ -829,6 +920,32 @@ function toDocumentSymbol(declaration: DeclarationNode): DocumentSymbol {
         range: toRange(field.range),
         selectionRange: toRange(field.name.range),
       })),
+    };
+  }
+  if (declaration.kind === "worker") {
+    return {
+      name: declaration.name.name,
+      detail: `异步 Worker（${declaration.operations.length} op）`,
+      kind: SymbolKind.Namespace,
+      range: toRange(declaration.range),
+      selectionRange: toRange(declaration.name.range),
+      children: declaration.operations.map((op) => {
+        const opId = op.annotations.find((annotation) => annotation.name.name === "opId")?.arguments[0]?.raw;
+        return {
+          name: op.name.name,
+          detail: `${opId ? `@opId(${opId}) ` : ""}返回 ${op.returnType.name}`,
+          kind: SymbolKind.Function,
+          range: toRange(op.range),
+          selectionRange: toRange(op.name.range),
+          children: op.parameters.map((parameter) => ({
+            name: parameter.name.name,
+            detail: parameter.type.name,
+            kind: SymbolKind.Variable,
+            range: toRange(parameter.range),
+            selectionRange: toRange(parameter.name.range),
+          })),
+        };
+      }),
     };
   }
   return {

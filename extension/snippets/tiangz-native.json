@@ -49,5 +49,15 @@
       "${1:value}: ${2:u32} = ${3:0};"
     ],
     "description": "声明不进入高频扫描工作集的低频字段"
+  },
+  "异步 Worker 操作组": {
+    "prefix": "worker",
+    "body": [
+      "worker ${1:simulation} {",
+      "  @opId(${2:1})",
+      "  op ${3:score}(${4:count}: ${5:u32}): ${6:u32};",
+      "}"
+    ],
+    "description": "声明绑定到 Native Worker 的异步二进制 v2 操作组"
   }
 }

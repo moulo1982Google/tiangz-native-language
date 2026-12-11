@@ -2,11 +2,17 @@ export { lexNativeDocument, type LexResult, type Token, type TokenKind } from ".
 export { formatNativeDocument } from "./formatter.js";
 export { parseNativeDocument } from "./parser.js";
 export {
+  NATIVE_WORKER_PROTOCOL_VERSION,
   nativeRustOperationName,
+  nativeRustWorkerDispatchName,
+  nativeRustWorkerOperationName,
   projectNativeEntityApi,
   projectNativeEntitySymbols,
   projectNativeFieldSymbols,
   projectNativeOperationSymbols,
+  projectNativeWorkerOperationDescriptor,
+  projectNativeWorkerOperationSymbols,
+  projectNativeWorkerSchemaDescriptor,
   toNativeCamelCase,
   toNativePascalCase,
   toNativeScreamingSnakeCase,
@@ -14,6 +20,8 @@ export {
   type NativeGeneratedSymbols,
   type NativeEntityApiProjection,
   type NativeProjectedEntityField,
+  type NativeWorkerOperationDescriptor,
+  type NativeWorkerSchemaDescriptor,
 } from "./projection.js";
 export {
   findNextAvailableTypeId,
@@ -46,6 +54,7 @@ export type {
   NativePersistenceWriteMode,
   NativeSemanticModel,
   NativeSource,
+  NativeWorkerOperationModel,
   NativeWorkspaceAnalysis,
   NumberLiteralNode,
   OperationDeclarationNode,
@@ -54,6 +63,8 @@ export type {
   SourcePosition,
   SourceRange,
   TypeReferenceNode,
+  WorkerDeclarationNode,
+  WorkerOperationDeclarationNode,
 } from "./types.js";
 
 export const NATIVE_LANGUAGE_ID = "tiangz-native";

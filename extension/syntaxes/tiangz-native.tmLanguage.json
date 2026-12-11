@@ -7,6 +7,7 @@
     { "include": "#annotations" },
     { "include": "#namespace" },
     { "include": "#entity" },
+    { "include": "#worker" },
     { "include": "#op" },
     { "include": "#keywords" },
     { "include": "#types" },
@@ -59,6 +60,17 @@
         }
       ]
     },
+    "worker": {
+      "patterns": [
+        {
+          "match": "\\b(worker)\\s+([a-z][a-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.worker.tiangz-native" },
+            "2": { "name": "entity.name.namespace.tiangz-native" }
+          }
+        }
+      ]
+    },
     "op": {
       "patterns": [
         {
@@ -82,7 +94,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.tiangz-native",
-          "match": "\\b(?:u32|i32|i8|f32|f64|bool|bytes|void)\\b"
+          "match": "\\b(?:u32|i32|i64|i8|f32|f64|bool|bytes|void)\\b"
         }
       ]
     },

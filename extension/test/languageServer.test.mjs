@@ -316,6 +316,92 @@ test("multi-root diagnostics, hover, navigation and typeId fixes stay with the r
   } finally { rpc.dispose(); }
 });
 
+test("serves hover, symbols, completions, and diagnostics for async worker declarations", async () => {
+  const rpc = new StdioRpc(serverPath);
+  try {
+    await rpc.request("initialize", {
+      processId: null,
+      rootUri: null,
+      capabilities: {},
+      workspaceFolders: [{ uri: "file:///worker-proj", name: "worker-proj" }],
+      initializationOptions: { validationDebounceMs: 20 },
+    });
+    rpc.notify("initialized", {});
+
+    const entityUri = "file:///worker-proj/Entity.native";
+    const workerUri = "file:///worker-proj/Workers.native";
+    const workerText = `namespace sim;
+worker simulation {
+  @opId(7)
+  op score(count: u32, data: bytes): u32;
+}
+`;
+    const ready = rpc.waitForNotification(
+      "textDocument/publishDiagnostics",
+      (params) => params.uri === workerUri && params.diagnostics.length === 0,
+    );
+    rpc.notify("textDocument/didOpen", {
+      textDocument: {
+        uri: entityUri,
+        languageId: "tiangz-native",
+        version: 1,
+        text: "namespace sim; abstract entity Entity { readonly id: u32; readonly instanceId: u32; }",
+      },
+    });
+    rpc.notify("textDocument/didOpen", {
+      textDocument: { uri: workerUri, languageId: "tiangz-native", version: 1, text: workerText },
+    });
+    await ready;
+
+    const symbols = await rpc.request("textDocument/documentSymbol", { textDocument: { uri: workerUri } });
+    assert.equal(symbols.length, 1);
+    assert.equal(symbols[0].name, "simulation");
+    assert.equal(symbols[0].children.length, 1);
+    assert.equal(symbols[0].children[0].name, "score");
+
+    const hover = await rpc.request("textDocument/hover", {
+      textDocument: { uri: workerUri },
+      position: { line: 3, character: 6 },
+    });
+    assert.match(hover.contents.value, /异步 Worker 操作 `simulation\.score`/);
+    assert.match(hover.contents.value, /操作号（opId）.*`7`/);
+    assert.match(hover.contents.value, /worker_simulation_score/);
+
+    const completions = await rpc.request("textDocument/completion", {
+      textDocument: { uri: workerUri },
+      position: { line: 2, character: 3 },
+    });
+    assert.ok(completions.some((item) => item.label === "opId"));
+
+    const sigHelp = await rpc.request("textDocument/signatureHelp", {
+      textDocument: { uri: workerUri },
+      position: { line: 2, character: 8 },
+    });
+    assert.match(sigHelp.signatures[0].label, /@opId\(id: u32\)/);
+
+    const dupUri = "file:///worker-proj/Dup.native";
+    const dupDiag = rpc.waitForNotification(
+      "textDocument/publishDiagnostics",
+      (params) => params.uri === dupUri && params.diagnostics.some((d) => d.code === "native.semantic.duplicate-op-id"),
+    );
+    rpc.notify("textDocument/didOpen", {
+      textDocument: {
+        uri: dupUri,
+        languageId: "tiangz-native",
+        version: 1,
+        text: "namespace sim; worker other { @opId(7) op clash(): void; }",
+      },
+    });
+    await dupDiag;
+
+    await rpc.request("shutdown", null);
+    rpc.notify("exit", null);
+    assert.equal(await rpc.waitForExit(), 0);
+  } finally {
+    rpc.dispose();
+  }
+});
+
 class StdioRpc {
   #child;
   #buffer = Buffer.alloc(0);
